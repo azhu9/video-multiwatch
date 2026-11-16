@@ -1,4 +1,4 @@
-# Multiwatch
+# Media Multiwatch
 
 A Chrome extension for watching several video tabs at once: one tab plays
 with audio in a large main view, the others show as muted live thumbnails
@@ -31,9 +31,9 @@ This isn't yet on the Chrome Web Store — load it as an unpacked extension:
 
 1. Open `chrome://extensions`, enable **Developer mode**.
 2. **Load unpacked** → select this repo's folder.
-3. Switch to a tab you want to track, then either click the Multiwatch
-   toolbar icon or right-click the page and choose **"Track this tab in
-   Multiwatch."** This opens the viewer and starts capturing it.
+3. Switch to a tab you want to track, then either click the Media
+   Multiwatch toolbar icon or right-click the page and choose **"Track this
+   tab in Media Multiwatch."** This opens the viewer and starts capturing it.
 4. Click any thumbnail to swap it into the main view.
 
 ## Known limitations

@@ -207,7 +207,7 @@ produce: that the toolbar-icon/context-menu invocation actually grants
 `tabCapture` access end-to-end, and the actual video quality/smoothness of
 the resulting stream. If a tile ever sits stuck on "Connecting…", check
 both the extension's service worker console (`chrome://extensions` →
-Multiwatch → "service worker") and the viewer tab's DevTools console —
+Media Multiwatch → "service worker") and the viewer tab's DevTools console —
 clicking the "Connecting…" overlay manually retries with a real click.
 
 ## Publishing to the Chrome Web Store

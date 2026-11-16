@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
-  "name": "Multiwatch",
-  "version": "0.9.1",
+  "name": "Media Multiwatch",
+  "version": "0.9.2",
   "description": "Track multiple live video tabs, watch one with audio, swap between them.",
   "permissions": ["tabs", "tabCapture", "activeTab", "storage", "contextMenus", "scripting"],
   "icons": {
@@ -15,7 +15,7 @@
     "type": "module"
   },
   "action": {
-    "default_title": "Multiwatch: track this tab",
+    "default_title": "Media Multiwatch: track this tab",
     "default_icon": {
       "16": "icons/icon16.png",
       "32": "icons/icon32.png",

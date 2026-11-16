@@ -83,7 +83,7 @@ async function openOrFocusViewer() {
 chrome.runtime.onInstalled.addListener(() => {
   chrome.contextMenus.create({
     id: "track-tab",
-    title: "Track this tab in Multiwatch",
+    title: "Track this tab in Media Multiwatch",
     contexts: ["page"],
   });
 });

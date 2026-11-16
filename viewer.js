@@ -549,7 +549,7 @@ function renderEmptyState() {
     empty = document.createElement("div");
     empty.className = "empty-state";
     empty.textContent =
-      'No tracked tabs yet — switch to a tab and click the toolbar icon, or right-click it and choose "Track this tab in Multiwatch."';
+      'No tracked tabs yet — switch to a tab and click the toolbar icon, or right-click it and choose "Track this tab in Media Multiwatch."';
     mainStage.appendChild(empty);
   } else if (hasAny && empty) {
     empty.remove();
