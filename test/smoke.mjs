@@ -7,14 +7,13 @@
 // Chrome window can produce — Playwright's synthetic clicks satisfy the
 // generic "user activation" requirement for getUserMedia, but not Chrome's
 // separate per-tab tabCapture grant. Tracking a tab here via a direct
-// runtime message (bypassing that gesture) is expected to make
-// "Start capture" fail with a tabCapture permission error — that's the
-// correct, secure behavior, not a bug. See README.md's Testing section.
+// runtime message (bypassing that gesture) is expected to make capture
+// fail with a tabCapture permission error — that's the correct, secure
+// behavior, not a bug. See README.md's Testing section.
 //
-// What this DOES verify: tiles render for tracked tabs, the start-capture
-// button wires up without throwing, and click-to-swap correctly moves a
-// tile into #main-stage and flips its mute flag — i.e. everything that
-// doesn't require a real capture grant.
+// What this DOES verify: tiles render for tracked tabs, drag/resize/click
+// mechanics on the freeform canvas, and everything else that doesn't
+// require a real capture grant.
 import { chromium } from "playwright";
 import http from "node:http";
 import fs from "node:fs";
@@ -83,7 +82,7 @@ async function main() {
   const viewer = await context.newPage();
   watchConsole(viewer, "viewer");
   await viewer.goto(`chrome-extension://${extId}/viewer.html`);
-  await viewer.waitForSelector("#main-stage");
+  await viewer.waitForSelector("#stage");
 
   const tabAId = await viewer.evaluate(async (port) => {
     const tabs = await chrome.tabs.query({ url: `http://localhost:${port}/stream-a.html*` });
@@ -101,11 +100,10 @@ async function main() {
   const tileCount = await viewer.locator(".tile").count();
   assert(tileCount === 2, `expected 2 tiles, got ${tileCount}`);
 
-  // Capture now starts automatically as soon as a tab is tracked (no more
-  // per-tile "Start capture" button) — give those in-flight attempts a
-  // moment. Real tabCapture can't succeed here (no genuine user gesture on
-  // browser chrome), but it should fail cleanly via the expected permission
-  // error rather than throwing/crashing the page.
+  // Capture starts automatically as soon as a tab is tracked. Real
+  // tabCapture can't succeed here (no genuine user gesture on browser
+  // chrome), but it should fail cleanly via the expected permission error
+  // rather than throwing/crashing the page.
   await viewer.waitForTimeout(500);
   const connectingCount = await viewer.locator(".connecting-overlay:not(.hidden)").count();
   assert(connectingCount === 2, `expected both tiles still showing "Connecting…", got ${connectingCount}`);
@@ -123,24 +121,32 @@ async function main() {
   }, tabBId);
   await viewer.waitForTimeout(200);
 
-  const thumbTile = viewer.locator("#thumb-strip .tile").first();
-  const thumbTabId = await thumbTile.getAttribute("data-tab-id");
-  await thumbTile.click();
-  await viewer.waitForTimeout(300);
+  const readPlacements = () =>
+    viewer.evaluate(() =>
+      [...document.querySelectorAll(".tile")].map((tile) => ({
+        tabId: tile.dataset.tabId,
+        hot: tile.classList.contains("hot"),
+        muted: tile.querySelector("video")?.muted,
+      }))
+    );
 
-  const placements = await viewer.evaluate(() =>
-    [...document.querySelectorAll(".tile")].map((tile) => ({
-      tabId: tile.dataset.tabId,
-      parent: tile.parentElement?.id,
-      muted: tile.querySelector("video")?.muted,
-    }))
-  );
-  const swapped = placements.find((p) => p.tabId === thumbTabId);
-  assert(swapped.parent === "main-stage", "clicked thumbnail should move to #main-stage");
-  assert(swapped.muted === false, "promoted tile should be unmuted");
-  const other = placements.find((p) => p.tabId !== thumbTabId);
-  assert(other.parent === "thumb-strip", "demoted tile should move to #thumb-strip");
-  assert(other.muted === true, "demoted tile should be muted");
+  // tabA (tracked first) gets the large default rect and is auto-hot
+  // (background.js hots the first tracked tab by default).
+  let placements = await readPlacements();
+  let hotTile = placements.find((p) => p.hot);
+  let coldTile = placements.find((p) => !p.hot);
+  assert(hotTile?.tabId === String(tabAId), "tabA should be hot by default (first tracked tab)");
+  assert(hotTile.muted === false, "hot tile should be unmuted");
+  assert(coldTile.muted === true, "cold tile should be muted");
+
+  // Click the cold tile (tabB) — should swap audio to it.
+  await viewer.locator(`.tile[data-tab-id="${tabBId}"]`).click();
+  await viewer.waitForTimeout(300);
+  placements = await readPlacements();
+  let bEntry = placements.find((p) => p.tabId === String(tabBId));
+  let aEntry = placements.find((p) => p.tabId === String(tabAId));
+  assert(bEntry.hot && bEntry.muted === false, "clicking tabB should make it hot/unmuted");
+  assert(!aEntry.hot && aEntry.muted === true, "tabA should become cold/muted");
 
   console.log("Tile/swap mechanics: PASS");
 
@@ -159,276 +165,239 @@ async function main() {
   const getCalls = () => viewer.evaluate(() => window.__scriptingCalls);
   const clearCalls = () => viewer.evaluate(() => (window.__scriptingCalls = []));
 
-  // thumbTabId is currently hot (promoted above). Mark it VOD via its badge —
+  // tabB is currently hot (promoted above). Mark it VOD via its badge —
   // since it's hot, that should immediately send a "play" call. The label
-  // bar is hover-revealed now, same as main-controls, so hover first.
-  await viewer.locator("#main-stage .tile").hover();
-  await viewer.locator("#main-stage .live-badge").click();
+  // bar is hover-revealed, so hover first.
+  const tileB = viewer.locator(`.tile[data-tab-id="${tabBId}"]`);
+  const tileA = viewer.locator(`.tile[data-tab-id="${tabAId}"]`);
+  await tileB.hover();
+  await tileB.locator(".live-badge").click();
   await viewer.waitForTimeout(200);
   let calls = await getCalls();
   assert(
-    calls.some((c) => c.tabId === Number(thumbTabId) && c.shouldPlay === true),
+    calls.some((c) => c.tabId === tabBId && c.shouldPlay === true),
     "marking the hot tile as VOD should sync it to playing"
   );
 
   // Promote the other (still-LIVE) tile, demoting our VOD tile — expect a pause.
   await clearCalls();
-  const otherTile = viewer.locator(`.tile[data-tab-id="${other.tabId}"]`);
-  await otherTile.click();
+  await tileA.click();
   await viewer.waitForTimeout(300);
   calls = await getCalls();
   assert(
-    calls.some((c) => c.tabId === Number(thumbTabId) && c.shouldPlay === false),
+    calls.some((c) => c.tabId === tabBId && c.shouldPlay === false),
     "demoting a VOD tile should pause it"
   );
   assert(
-    !calls.some((c) => c.tabId === Number(other.tabId)),
+    !calls.some((c) => c.tabId === tabAId),
     "a tile still marked LIVE should never receive play/pause calls"
   );
 
   // Swap back — expect the VOD tile to resume.
   await clearCalls();
-  await viewer.locator(`.tile[data-tab-id="${thumbTabId}"]`).click();
+  await tileB.click();
   await viewer.waitForTimeout(300);
   calls = await getCalls();
   assert(
-    calls.some((c) => c.tabId === Number(thumbTabId) && c.shouldPlay === true),
-    "promoting a VOD tile back to main should resume it"
+    calls.some((c) => c.tabId === tabBId && c.shouldPlay === true),
+    "promoting a VOD tile back to hot should resume it"
   );
 
   console.log("Live/VOD pause-on-demote mechanics: PASS");
 
   // --- Manual play/pause button, and that a manual pause survives a swap ---
-  // main-controls is hover-revealed (opacity:0/pointer-events:none until the
-  // tile is hovered), so a real .hover() is needed before .click() will see
-  // it as interactable — exactly what a real mouse hovering the tile does.
+  // main-controls is hover-revealed, so a real .hover() is needed before
+  // .click() will see it as interactable — exactly what a real mouse
+  // hovering the tile does. tabB is hot at this point.
   await clearCalls();
-  await viewer.locator("#main-stage .tile").hover();
-  await viewer.locator("#main-stage .play-pause-btn").click();
+  await tileB.hover();
+  await tileB.locator(".play-pause-btn").click();
   await viewer.waitForTimeout(200);
   calls = await getCalls();
   assert(
-    calls.some((c) => c.tabId === Number(thumbTabId) && c.shouldPlay === false),
-    "clicking pause in the main view should pause the VOD source"
+    calls.some((c) => c.tabId === tabBId && c.shouldPlay === false),
+    "clicking pause should pause the VOD source"
   );
-  const paused = await viewer.evaluate(() => document.querySelector("#main-stage video").paused);
+  const paused = await viewer.evaluate(
+    (id) => document.querySelector(`.tile[data-tab-id="${id}"] video`).paused,
+    tabBId
+  );
   assert(paused === true, "local video element should reflect the manual pause");
 
   // Swap away and back — the manual pause should NOT be auto-resumed.
   await clearCalls();
-  await otherTile.click();
+  await tileA.click();
   await viewer.waitForTimeout(300);
-  await viewer.locator(`.tile[data-tab-id="${thumbTabId}"]`).click();
+  await tileB.click();
   await viewer.waitForTimeout(300);
   calls = await getCalls();
   assert(
-    !calls.some((c) => c.tabId === Number(thumbTabId) && c.shouldPlay === true),
+    !calls.some((c) => c.tabId === tabBId && c.shouldPlay === true),
     "a manual pause should survive being swapped away and back"
   );
 
   // The play button explicitly resumes it.
   await clearCalls();
-  await viewer.locator("#main-stage .tile").hover();
-  await viewer.locator("#main-stage .play-pause-btn").click();
+  await tileB.hover();
+  await tileB.locator(".play-pause-btn").click();
   await viewer.waitForTimeout(200);
   calls = await getCalls();
   assert(
-    calls.some((c) => c.tabId === Number(thumbTabId) && c.shouldPlay === true),
-    "clicking play in the main view should resume the VOD source"
+    calls.some((c) => c.tabId === tabBId && c.shouldPlay === true),
+    "clicking play should resume the VOD source"
   );
 
   console.log("Manual pause/resume mechanics: PASS");
 
-  // --- Thumbnail layout toggle ---
-  for (const mode of ["overlay-bottom", "overlay-left", "below"]) {
-    await viewer.locator("#thumb-layout-select").selectOption(mode);
-    const hasClass = await viewer.evaluate(() => document.getElementById("stage").className);
-    assert(hasClass.includes(`layout-${mode}`), `#stage should carry layout-${mode} after selecting it`);
-  }
-  console.log("Thumbnail layout toggle: PASS");
-
   // --- Thumbnail quality toggle ---
-  // "other" (from the swap-mechanics section above) is the current thumbnail
-  // tile. applyConstraints on a real canvas.captureStream() track is a
-  // normal WebRTC API call (not gated like tabCapture/scripting), so this
-  // checks real effect via getConstraints() rather than stubbing anything.
+  // tabA is currently cold. applyConstraints on a real canvas.captureStream()
+  // track is a normal WebRTC API call (not gated like tabCapture/scripting),
+  // so this checks real effect via getConstraints() rather than stubbing.
   await viewer.locator("#thumb-quality-select").selectOption("high");
   await viewer.waitForTimeout(150);
-  let coldConstraints = await viewer.evaluate((tid) => {
-    const video = document.querySelector(`.tile[data-tab-id="${tid}"] video`);
+  let qualityConstraints = await viewer.evaluate((id) => {
+    const video = document.querySelector(`.tile[data-tab-id="${id}"] video`);
     return video.srcObject.getVideoTracks()[0].getConstraints();
-  }, other.tabId);
-  assert(coldConstraints.frameRate === 30, `expected high-quality frameRate 30, got ${coldConstraints.frameRate}`);
+  }, tabAId);
+  assert(qualityConstraints.frameRate === 30, `expected high-quality frameRate 30, got ${qualityConstraints.frameRate}`);
 
   await viewer.locator("#thumb-quality-select").selectOption("low");
   await viewer.waitForTimeout(150);
-  coldConstraints = await viewer.evaluate((tid) => {
-    const video = document.querySelector(`.tile[data-tab-id="${tid}"] video`);
+  qualityConstraints = await viewer.evaluate((id) => {
+    const video = document.querySelector(`.tile[data-tab-id="${id}"] video`);
     return video.srcObject.getVideoTracks()[0].getConstraints();
-  }, other.tabId);
-  assert(coldConstraints.frameRate === 8, `expected low-quality frameRate 8 after switching back, got ${coldConstraints.frameRate}`);
+  }, tabAId);
+  assert(qualityConstraints.frameRate === 8, `expected low-quality frameRate 8 after switching back, got ${qualityConstraints.frameRate}`);
   console.log("Thumbnail quality toggle: PASS");
 
   // --- Resync button ---
-  await viewer.locator("#main-stage .tile").hover();
-  await viewer.locator("#main-stage .resync-btn").click();
+  await tileB.hover();
+  await tileB.locator(".resync-btn").click();
   await viewer.waitForTimeout(200);
-  const hasSrc = await viewer.evaluate(() => !!document.querySelector("#main-stage video").srcObject);
-  assert(hasSrc, "main video should still have a srcObject after resync");
+  const hasSrc = await viewer.evaluate(
+    (id) => !!document.querySelector(`.tile[data-tab-id="${id}"] video`).srcObject,
+    tabBId
+  );
+  assert(hasSrc, "video should still have a srcObject after resync");
   console.log("Resync button: PASS");
 
   // --- Number-key hotkeys ---
-  // hotkeyOrder is track order, not hot/cold order: tabA (tracked first) is
-  // slot 1, tabB (tracked second, aka thumbTabId) is slot 2 — regardless of
+  // tabOrder is track order: tabA is slot 1, tabB is slot 2 — regardless of
   // which is currently hot. A leftover focused <select> from the toggles
   // above would make our isTypingTarget guard swallow the keypress, so
   // explicitly blur first, matching a real user having clicked elsewhere.
+  const readHotTabId = () =>
+    viewer.evaluate(() => document.querySelector(".tile.hot")?.dataset.tabId);
   await viewer.evaluate(() => document.activeElement?.blur());
   await viewer.keyboard.press("1");
   await viewer.waitForTimeout(200);
-  let mainTabId = await viewer.evaluate(() => document.querySelector("#main-stage .tile")?.dataset.tabId);
-  assert(mainTabId === other.tabId, `pressing "1" should promote the first-tracked tab (${other.tabId}), got ${mainTabId}`);
+  let hotId = await readHotTabId();
+  assert(hotId === String(tabAId), `pressing "1" should promote the first-tracked tab (${tabAId}), got ${hotId}`);
 
   await viewer.keyboard.press("2");
   await viewer.waitForTimeout(200);
-  mainTabId = await viewer.evaluate(() => document.querySelector("#main-stage .tile")?.dataset.tabId);
-  assert(mainTabId === thumbTabId, `pressing "2" should promote the second-tracked tab (${thumbTabId}), got ${mainTabId}`);
+  hotId = await readHotTabId();
+  assert(hotId === String(tabBId), `pressing "2" should promote the second-tracked tab (${tabBId}), got ${hotId}`);
   console.log("Number-key hotkeys: PASS");
 
-  // --- Split view (shift+click) ---
-  // tabB is hot (main), tabA is the lone thumbnail at this point.
-  await viewer.locator(`.tile[data-tab-id="${tabAId}"]`).click({ modifiers: ["Shift"] });
-  await viewer.waitForTimeout(200);
-  let splitState = await viewer.evaluate(({ a }) => ({
-    mainStageHasSplit: document.getElementById("main-stage").classList.contains("split"),
-    tileIsSplit: document.querySelector(`.tile[data-tab-id="${a}"]`)?.classList.contains("split-tile"),
-    tileParent: document.querySelector(`.tile[data-tab-id="${a}"]`)?.parentElement?.id,
-    muted: document.querySelector(`.tile[data-tab-id="${a}"] video`)?.muted,
-  }), { a: tabAId });
-  assert(splitState.mainStageHasSplit, "shift+click should put #main-stage into split mode");
-  assert(splitState.tileIsSplit, "shift-clicked tile should carry .split-tile");
-  assert(splitState.tileParent === "main-stage", "split tile should be placed in #main-stage");
-  assert(splitState.muted === true, "split tile should stay muted — only the hot tile has audio");
-
-  // Shift+click again to exit split.
-  await viewer.locator(`.tile[data-tab-id="${tabAId}"]`).click({ modifiers: ["Shift"] });
-  await viewer.waitForTimeout(200);
-  splitState = await viewer.evaluate(() => ({
-    mainStageHasSplit: document.getElementById("main-stage").classList.contains("split"),
-  }));
-  assert(!splitState.mainStageHasSplit, "shift+click again should exit split mode");
-  console.log("Split view (shift+click): PASS");
-
-  // --- Split view via the visible button (discoverability fix — the
-  // overlay-bottom bar, including this button, is hover-revealed now) ---
-  const thumbA = viewer.locator(`.tile[data-tab-id="${tabAId}"]`);
-  await thumbA.hover();
-  await thumbA.locator(".split-btn").click();
-  await viewer.waitForTimeout(200);
-  splitState = await viewer.evaluate(({ a }) => ({
-    mainStageHasSplit: document.getElementById("main-stage").classList.contains("split"),
-    btnActive: document.querySelector(`.tile[data-tab-id="${a}"] .split-btn`)?.classList.contains("active"),
-  }), { a: tabAId });
-  assert(splitState.mainStageHasSplit, "clicking the split button should enter split mode");
-  assert(splitState.btnActive, "the split button should show active state while split");
-
-  await thumbA.hover(); // now in #main-stage as the split tile — re-hover there
-  await thumbA.locator(".split-btn").click();
-  await viewer.waitForTimeout(200);
-  splitState = await viewer.evaluate(() => ({
-    mainStageHasSplit: document.getElementById("main-stage").classList.contains("split"),
-  }));
-  assert(!splitState.mainStageHasSplit, "clicking the split button again should exit split mode");
-  console.log("Split view (button): PASS");
-
-  // --- Clicking either split-mode tile swaps audio between them, and
-  // exiting split cleanly returns to a single full tile ---
-  // Reproduces the exact bug reported: plain-clicking the split partner
-  // used to leave splitTabId stale (still pointing at a tile that was now
-  // also hot), so #main-stage kept its "split" layout/width with only one
-  // tile left in it — rendered centered and half-width instead of normal.
-  //
-  // Force a known baseline first via the real (not stubbed) promoteToHot/
-  // toggleSplit functions directly — prior tests in this file may have left
-  // hot/split state anywhere, and the point of this block is the swap
-  // behavior itself, not re-deriving setup through a chain of UI clicks.
-  await viewer.evaluate(
-    ({ a, b }) => {
-      window.promoteToHot(a);
-      window.toggleSplit(b);
-    },
-    { a: tabAId, b: tabBId }
-  );
-  await viewer.waitForTimeout(200);
-  let state = await viewer.evaluate(({ a, b }) => ({
-    tileCount: document.querySelectorAll("#main-stage .tile").length,
-    aMuted: document.querySelector(`.tile[data-tab-id="${a}"] video`)?.muted,
-    bMuted: document.querySelector(`.tile[data-tab-id="${b}"] video`)?.muted,
-  }), { a: tabAId, b: tabBId });
-  assert(state.tileCount === 2, `expected 2 tiles in #main-stage after entering split, got ${state.tileCount}`);
-  assert(state.aMuted === false && state.bMuted === true, "baseline should be: A hot (unmuted), B split (muted)");
-
-  // Plain-click the split tile (B) — should swap audio to B, keep both shown.
-  await viewer.locator(`.tile[data-tab-id="${tabBId}"]`).click();
-  await viewer.waitForTimeout(200);
-  state = await viewer.evaluate(({ a, b }) => ({
-    mainStageHasSplit: document.getElementById("main-stage").classList.contains("split"),
-    tileCount: document.querySelectorAll("#main-stage .tile").length,
-    aMuted: document.querySelector(`.tile[data-tab-id="${a}"] video`)?.muted,
-    bMuted: document.querySelector(`.tile[data-tab-id="${b}"] video`)?.muted,
-  }), { a: tabAId, b: tabBId });
-  assert(state.mainStageHasSplit, "split mode should still be active after swapping audio within it");
-  assert(state.tileCount === 2, `expected both tiles to remain shown after the swap, got ${state.tileCount}`);
-  assert(state.bMuted === false, "clicking B should make it the audio-focused (unmuted) tile");
-  assert(state.aMuted === true, "A should become muted (the split partner) after the swap");
-
-  // Swap back by clicking A again — symmetric in the other direction too.
-  await viewer.locator(`.tile[data-tab-id="${tabAId}"]`).click();
-  await viewer.waitForTimeout(200);
-  state = await viewer.evaluate(({ a, b }) => ({
-    tileCount: document.querySelectorAll("#main-stage .tile").length,
-    aMuted: document.querySelector(`.tile[data-tab-id="${a}"] video`)?.muted,
-  }), { a: tabAId, b: tabBId });
-  assert(state.tileCount === 2, `expected both tiles still shown after swapping back, got ${state.tileCount}`);
-  assert(state.aMuted === false, "clicking A again should swap audio back to it");
-
-  // Exit split via its button — should land on exactly one full tile, not a
-  // leftover half-width centered one.
-  const splitTile = viewer.locator("#main-stage .tile.split-tile");
-  await splitTile.hover();
-  await splitTile.locator(".split-btn").click();
-  await viewer.waitForTimeout(200);
-  state = await viewer.evaluate(() => ({
-    mainStageHasSplit: document.getElementById("main-stage").classList.contains("split"),
-    tileCount: document.querySelectorAll("#main-stage .tile").length,
-  }));
-  assert(!state.mainStageHasSplit, "#main-stage should lose the split class on exit");
-  assert(state.tileCount === 1, `expected exactly 1 tile in #main-stage after exiting split, got ${state.tileCount}`);
-  console.log("Split view audio-swap + clean exit: PASS");
-
   // --- Cycle hotkeys (arrow keys) ---
-  // Force a known baseline (tabB hot) rather than relying on exactly what
-  // state the split-view block above left things in. tabOrder is
-  // [tabA, tabB] (track order), so ArrowRight should move audio focus to
-  // tabA, and a second ArrowRight should wrap back to tabB.
   await viewer.evaluate((id) => window.promoteToHot(id), tabBId);
   await viewer.waitForTimeout(200);
   await viewer.evaluate(() => document.activeElement?.blur());
   await viewer.keyboard.press("ArrowRight");
   await viewer.waitForTimeout(200);
-  mainTabId = await viewer.evaluate(() => document.querySelector("#main-stage .tile")?.dataset.tabId);
-  assert(mainTabId === String(tabAId), `ArrowRight should cycle to tabA, got ${mainTabId}`);
+  hotId = await readHotTabId();
+  assert(hotId === String(tabAId), `ArrowRight should cycle to tabA, got ${hotId}`);
 
   await viewer.keyboard.press("ArrowRight");
   await viewer.waitForTimeout(200);
-  mainTabId = await viewer.evaluate(() => document.querySelector("#main-stage .tile")?.dataset.tabId);
-  assert(mainTabId === String(tabBId), `ArrowRight should wrap back to tabB, got ${mainTabId}`);
+  hotId = await readHotTabId();
+  assert(hotId === String(tabBId), `ArrowRight should wrap back to tabB, got ${hotId}`);
 
   await viewer.keyboard.press("ArrowLeft");
   await viewer.waitForTimeout(200);
-  mainTabId = await viewer.evaluate(() => document.querySelector("#main-stage .tile")?.dataset.tabId);
-  assert(mainTabId === String(tabAId), `ArrowLeft should cycle back to tabA, got ${mainTabId}`);
+  hotId = await readHotTabId();
+  assert(hotId === String(tabAId), `ArrowLeft should cycle back to tabA, got ${hotId}`);
   console.log("Cycle hotkeys (arrow keys): PASS");
+
+  // --- Toolbar collapse toggle ---
+  const toolbarHiddenBefore = await viewer.evaluate(() =>
+    document.getElementById("toolbar").classList.contains("hidden")
+  );
+  assert(!toolbarHiddenBefore, "toolbar should be visible by default");
+  await viewer.locator("#toolbar-toggle").click();
+  await viewer.waitForTimeout(100);
+  let toolbarHidden = await viewer.evaluate(() =>
+    document.getElementById("toolbar").classList.contains("hidden")
+  );
+  assert(toolbarHidden, "clicking the toggle should hide the toolbar");
+  await viewer.locator("#toolbar-toggle").click();
+  await viewer.waitForTimeout(100);
+  toolbarHidden = await viewer.evaluate(() => document.getElementById("toolbar").classList.contains("hidden"));
+  assert(!toolbarHidden, "clicking the toggle again should show the toolbar");
+  console.log("Toolbar collapse toggle: PASS");
+
+  // --- Drag to reposition ---
+  // Use real mouse events (not a stubbed rect mutation) so this exercises
+  // the actual pointerdown/pointermove/pointerup handlers.
+  const readRect = (id) =>
+    viewer.evaluate((tid) => {
+      const el = document.querySelector(`.tile[data-tab-id="${tid}"]`);
+      return { left: parseFloat(el.style.left), top: parseFloat(el.style.top) };
+    }, id);
+  const hotBeforeDrag = await readHotTabId();
+  const before = await readRect(tabAId);
+  const box = await tileA.boundingBox();
+  // Click somewhere safely inside the tile body (not the hover-revealed
+  // bottom bar or the corner resize handle) — the vertical center, 40px
+  // in from the left edge, comfortably clears both.
+  const startX = box.x + 40;
+  const startY = box.y + box.height / 2;
+  await viewer.mouse.move(startX, startY);
+  await viewer.mouse.down();
+  await viewer.mouse.move(startX + 80, startY + 50, { steps: 8 });
+  await viewer.mouse.up();
+  await viewer.waitForTimeout(150);
+  const after = await readRect(tabAId);
+  assert(
+    Math.abs(after.left - before.left - 80) < 2 && Math.abs(after.top - before.top - 50) < 2,
+    `expected tile to move by (80,50), moved by (${after.left - before.left},${after.top - before.top})`
+  );
+  // A real drag (moved past the threshold) must not also flip audio focus.
+  hotId = await readHotTabId();
+  assert(hotId === hotBeforeDrag, "dragging a tile should not change which one is hot");
+  console.log("Drag to reposition: PASS");
+
+  // --- Resize via corner handle ---
+  const readSize = (id) =>
+    viewer.evaluate((tid) => {
+      const el = document.querySelector(`.tile[data-tab-id="${tid}"]`);
+      return { width: parseFloat(el.style.width), height: parseFloat(el.style.height) };
+    }, id);
+  const sizeBefore = await readSize(tabAId);
+  const handleBox = await tileA.locator(".resize-handle").boundingBox();
+  const hx = handleBox.x + handleBox.width / 2;
+  const hy = handleBox.y + handleBox.height / 2;
+  await viewer.mouse.move(hx, hy);
+  await viewer.mouse.down();
+  await viewer.mouse.move(hx + 60, hy + 40, { steps: 8 });
+  await viewer.mouse.up();
+  await viewer.waitForTimeout(150);
+  const sizeAfter = await readSize(tabAId);
+  assert(
+    Math.abs(sizeAfter.width - sizeBefore.width - 60) < 2 && Math.abs(sizeAfter.height - sizeBefore.height - 40) < 2,
+    `expected tile to grow by (60,40), grew by (${sizeAfter.width - sizeBefore.width},${sizeAfter.height - sizeBefore.height})`
+  );
+  // Resizing must not also start a drag (position should be unchanged) or
+  // flip audio focus.
+  const posAfterResize = await readRect(tabAId);
+  assert(
+    posAfterResize.left === after.left && posAfterResize.top === after.top,
+    "resizing should not also move the tile"
+  );
+  hotId = await readHotTabId();
+  assert(hotId === hotBeforeDrag, "resizing a tile should not change which one is hot");
+  console.log("Resize via corner handle: PASS");
 
   // --- Stale-capture detection via a real tab navigation ---
   // This is a genuine end-to-end check, not a stub: navigating tabA for
@@ -437,39 +406,23 @@ async function main() {
   // TAB_NAVIGATED, which the viewer should catch and mark that tile lost.
   await tabA.goto(`http://localhost:${PORT}/stream-b.html`);
   await viewer.waitForTimeout(500);
-  const lostState = await viewer.evaluate(({ a }) => {
-    const tile = document.querySelector(`.tile[data-tab-id="${a}"]`);
+  const lostState = await viewer.evaluate((id) => {
+    const tile = document.querySelector(`.tile[data-tab-id="${id}"]`);
     return {
       overlayVisible: !tile.querySelector(".connecting-overlay").classList.contains("hidden"),
       overlayText: tile.querySelector(".connecting-overlay").textContent,
       hasSrc: !!tile.querySelector("video").srcObject,
     };
-  }, { a: tabAId });
+  }, tabAId);
   assert(lostState.overlayVisible, "navigating the tracked tab should surface the connecting/lost overlay");
   assert(lostState.overlayText.includes("Capture lost"), `expected "Capture lost" text, got "${lostState.overlayText}"`);
   assert(!lostState.hasSrc, "video srcObject should be cleared once capture is marked lost");
   console.log("Stale-capture detection (real navigation): PASS");
 
-  // --- Overlay layouts have no background (regression check — an earlier
-  // version left the gradient removed but the solid #thumb-strip background
-  // still showing through as a flat black box) ---
-  await viewer.locator("#thumb-layout-select").selectOption("overlay-left");
-  await viewer.waitForTimeout(150);
-  const stripBg = await viewer.evaluate(
-    () => getComputedStyle(document.getElementById("thumb-strip")).backgroundColor
-  );
-  assert(
-    stripBg === "rgba(0, 0, 0, 0)" || stripBg === "transparent",
-    `expected #thumb-strip to have no background in overlay mode, got "${stripBg}"`
-  );
-  await viewer.locator("#thumb-layout-select").selectOption("below");
-  console.log("Overlay layout has no background: PASS");
-
   // --- Untracking pauses the source tab ---
   // Stopping capture restores the source tab's native audio — without an
   // explicit pause, untracking leaves it playing audibly in the background.
   await clearCalls();
-  const tileA = viewer.locator(`.tile[data-tab-id="${tabAId}"]`);
   await tileA.hover();
   await tileA.locator(".remove-btn").click();
   await viewer.waitForTimeout(200);

@@ -6,17 +6,10 @@
     <link rel="stylesheet" href="viewer.css" />
   </head>
   <body>
+    <button id="toolbar-toggle" title="Hide the toolbar">▴</button>
     <header id="toolbar">
       <h1>Media Multiwatch</h1>
-      <span class="hint">To track a tab: switch to it, then click the Media Multiwatch toolbar icon or right-click the page and choose "Track this tab in Media Multiwatch."</span>
-      <label id="thumb-layout-control">
-        Thumbnails:
-        <select id="thumb-layout-select">
-          <option value="below">Below</option>
-          <option value="overlay-bottom">Overlay bottom</option>
-          <option value="overlay-left">Overlay left</option>
-        </select>
-      </label>
+      <span class="hint">To track a tab: switch to it, then click the Media Multiwatch toolbar icon or right-click the page and choose "Track this tab in Media Multiwatch." Drag a tile to move it, drag its corner to resize it, click it to switch audio here.</span>
       <label id="thumb-quality-control">
         Thumbnail quality:
         <select id="thumb-quality-select">
@@ -27,10 +20,7 @@
       </label>
     </header>
 
-    <div id="stage">
-      <main id="main-stage"></main>
-      <section id="thumb-strip"></section>
-    </div>
+    <div id="stage"></div>
 
     <script src="viewer.js"></script>
   </body>

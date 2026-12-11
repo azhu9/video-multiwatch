@@ -19,43 +19,46 @@ const COLD_PRESETS = {
 let coldConstraints = COLD_PRESETS.low;
 
 // tabId -> { tab, wrapper, video, connectingOverlay, liveBadge, hotkeyBadge,
-//            splitBtn, stream|null, capturing: a startCapture() call is in flight,
-//            isLive: null (unknown) | true (live, never paused) | false
-//            (VOD, paused while demoted), appliedHot/appliedShown: last
-//            audio-focus/main-stage-visibility state we acted on,
-//            userPaused: true once the user hits pause themselves, so an
-//            auto-promote doesn't silently override it }
+//            resizeHandle, stream|null, capturing: a startCapture() call is
+//            in flight, isLive: null (unknown) | true (live, never paused) |
+//            false (VOD, paused while not audio-focused), appliedHot: last
+//            audio-focus state we acted on, userPaused: true once the user
+//            hits pause themselves, so an auto-promote doesn't silently
+//            override it, rect: {x,y,w,h} — this tile's freeform position
+//            and size on #stage, entirely independent of hot/cold (which
+//            only controls audio + capture quality, not layout) }
 const entries = new Map();
 let hotTabId = null; // the one tab with audio
-let splitTabId = null; // an optional second tab shown large (muted) alongside it — shift+click a thumbnail to set
-// Canonical tab order: drives hotkey numbering, DOM order, and cycling.
+// Canonical tab order: drives hotkey numbering and cycling.
 let tabOrder = [];
+let topZ = 1;
 
-const mainStage = document.getElementById("main-stage");
-const thumbStrip = document.getElementById("thumb-strip");
 const stage = document.getElementById("stage");
-const thumbLayoutSelect = document.getElementById("thumb-layout-select");
+const toolbar = document.getElementById("toolbar");
+const toolbarToggle = document.getElementById("toolbar-toggle");
 const thumbQualitySelect = document.getElementById("thumb-quality-select");
 
-const THUMB_LAYOUT_KEY = "multiwatch:thumbLayout";
-function applyThumbLayout(mode) {
-  stage.classList.remove("layout-below", "layout-overlay-bottom", "layout-overlay-left");
-  stage.classList.add(`layout-${mode}`);
+const TOOLBAR_HIDDEN_KEY = "multiwatch:toolbarHidden";
+function applyToolbarHidden(hidden) {
+  toolbar.classList.toggle("hidden", hidden);
+  toolbarToggle.textContent = hidden ? "▾" : "▴";
+  toolbarToggle.title = hidden ? "Show the toolbar" : "Hide the toolbar";
   try {
-    localStorage.setItem(THUMB_LAYOUT_KEY, mode);
+    localStorage.setItem(TOOLBAR_HIDDEN_KEY, hidden ? "1" : "0");
   } catch {
     // Private window or blocked storage — fine, just won't persist.
   }
 }
-thumbLayoutSelect.addEventListener("change", (e) => applyThumbLayout(e.target.value));
-let savedThumbLayout = "below";
+toolbarToggle.addEventListener("click", () => {
+  applyToolbarHidden(!toolbar.classList.contains("hidden"));
+});
+let savedToolbarHidden = false;
 try {
-  savedThumbLayout = localStorage.getItem(THUMB_LAYOUT_KEY) || "below";
+  savedToolbarHidden = localStorage.getItem(TOOLBAR_HIDDEN_KEY) === "1";
 } catch {
-  // Ignore — default to "below".
+  // Ignore — default to shown.
 }
-thumbLayoutSelect.value = savedThumbLayout;
-applyThumbLayout(savedThumbLayout);
+applyToolbarHidden(savedToolbarHidden);
 
 const THUMB_QUALITY_KEY = "multiwatch:thumbQuality";
 function applyThumbQuality(preset) {
@@ -65,13 +68,11 @@ function applyThumbQuality(preset) {
   } catch {
     // Ignore — just won't persist.
   }
-  // applyHotness() only re-applies constraints when a tile's shown/hidden
-  // state *changes* — a quality-setting change needs to push to every
-  // currently-cold tile immediately, regardless of whether that changed.
-  // Skips anything shown in #main-stage (hot or split), which stays at
-  // HOT_CONSTRAINTS regardless of this setting.
+  // applyHotness() only re-applies constraints when a tile's hot state
+  // *changes* — a quality-setting change needs to push to every currently
+  // cold tile immediately, regardless of whether that changed.
   for (const [, entry] of entries) {
-    if (entry.appliedShown || !entry.stream) continue;
+    if (entry.appliedHot || !entry.stream) continue;
     entry.stream
       .getVideoTracks()[0]
       ?.applyConstraints(coldConstraints)
@@ -92,11 +93,127 @@ function sendMessage(message) {
   return chrome.runtime.sendMessage(message);
 }
 
+// --- Freeform layout: drag to move, drag the corner handle to resize ---
+// This replaces the old fixed main-stage/thumbnail-strip split and the
+// dedicated "split view" toggle entirely. Showing two (or more) tiles large
+// side by side was a special-cased single second slot before; now it's just
+// a matter of resizing whichever tiles you want big, which generalizes to
+// any number/arrangement instead of exactly one audio tile + one partner.
+
+const MIN_TILE_W = 160;
+const MIN_TILE_H = 90;
+
+function bringToFront(entry) {
+  entry.wrapper.style.zIndex = String(++topZ);
+}
+
+function applyRect(entry) {
+  entry.wrapper.style.left = `${entry.rect.x}px`;
+  entry.wrapper.style.top = `${entry.rect.y}px`;
+  entry.wrapper.style.width = `${entry.rect.w}px`;
+  entry.wrapper.style.height = `${entry.rect.h}px`;
+}
+
+function clampRect(rect) {
+  const bounds = stage.getBoundingClientRect();
+  const w = Math.max(MIN_TILE_W, Math.min(rect.w, Math.max(MIN_TILE_W, bounds.width)));
+  const h = Math.max(MIN_TILE_H, Math.min(rect.h, Math.max(MIN_TILE_H, bounds.height)));
+  const x = Math.max(0, Math.min(rect.x, Math.max(0, bounds.width - w)));
+  const y = Math.max(0, Math.min(rect.y, Math.max(0, bounds.height - h)));
+  return { x, y, w, h };
+}
+
+// The first tracked tab gets a large default so there's an immediately
+// usable layout with zero manual setup. Every tab after that gets a small
+// tile cascaded diagonally (wrapping every 8) — there's no longer a single
+// implied "next" slot to auto-arrange into; the user decides what's big by
+// resizing it themselves.
+const FIRST_TILE_RECT = { x: 24, y: 24, w: 760, h: 428 };
+
+function defaultRect(index) {
+  if (index === 0) return { ...FIRST_TILE_RECT };
+  // Grid to the right of the first (big) tile's column, not on top of it —
+  // an earlier version cascaded diagonally from the same (24,24) origin as
+  // the first tile, so the second tracked tab's default tile landed
+  // completely hidden underneath it.
+  const cols = 3;
+  const cellW = 280;
+  const cellH = 158;
+  const gap = 16;
+  const col = (index - 1) % cols;
+  const row = Math.floor((index - 1) / cols);
+  return {
+    x: FIRST_TILE_RECT.x + FIRST_TILE_RECT.w + gap + col * (cellW + gap),
+    y: FIRST_TILE_RECT.y + row * (cellH + gap),
+    w: cellW,
+    h: cellH,
+  };
+}
+
+function startDrag(entry, e) {
+  if (e.button !== 0) return;
+  if (e.target.closest(".overlay-bottom, .resize-handle, .connecting-overlay")) return;
+  bringToFront(entry);
+  const startX = e.clientX;
+  const startY = e.clientY;
+  const origX = entry.rect.x;
+  const origY = entry.rect.y;
+  let moved = false;
+  entry.wrapper.setPointerCapture(e.pointerId);
+
+  const onMove = (ev) => {
+    const dx = ev.clientX - startX;
+    const dy = ev.clientY - startY;
+    if (Math.abs(dx) > 3 || Math.abs(dy) > 3) moved = true;
+    if (!moved) return;
+    const bounds = stage.getBoundingClientRect();
+    entry.rect.x = Math.max(0, Math.min(origX + dx, Math.max(0, bounds.width - entry.rect.w)));
+    entry.rect.y = Math.max(0, Math.min(origY + dy, Math.max(0, bounds.height - entry.rect.h)));
+    applyRect(entry);
+  };
+  const onUp = () => {
+    entry.wrapper.removeEventListener("pointermove", onMove);
+    entry.wrapper.removeEventListener("pointerup", onUp);
+    // A real drag (moved past the threshold) doesn't also promote — only a
+    // genuine click (no meaningful movement) switches audio focus here.
+    if (!moved && entry.stream) promoteToHot(entry.tab.id);
+  };
+  entry.wrapper.addEventListener("pointermove", onMove);
+  entry.wrapper.addEventListener("pointerup", onUp, { once: true });
+}
+
+function startResize(entry, e) {
+  if (e.button !== 0) return;
+  e.stopPropagation(); // don't also start a drag on the wrapper
+  bringToFront(entry);
+  const startX = e.clientX;
+  const startY = e.clientY;
+  const origW = entry.rect.w;
+  const origH = entry.rect.h;
+  entry.resizeHandle.setPointerCapture(e.pointerId);
+
+  const onMove = (ev) => {
+    const dx = ev.clientX - startX;
+    const dy = ev.clientY - startY;
+    const bounds = stage.getBoundingClientRect();
+    entry.rect.w = Math.max(MIN_TILE_W, Math.min(origW + dx, bounds.width - entry.rect.x));
+    entry.rect.h = Math.max(MIN_TILE_H, Math.min(origH + dy, bounds.height - entry.rect.y));
+    applyRect(entry);
+  };
+  const onUp = () => {
+    entry.resizeHandle.removeEventListener("pointermove", onMove);
+    entry.resizeHandle.removeEventListener("pointerup", onUp);
+  };
+  entry.resizeHandle.addEventListener("pointermove", onMove);
+  entry.resizeHandle.addEventListener("pointerup", onUp, { once: true });
+}
+
 function buildTile(tab) {
   const wrapper = document.createElement("div");
   wrapper.className = "tile";
   wrapper.dataset.tabId = String(tab.id);
-  wrapper.title = "Click to switch audio to this tab. Shift+click to also show it large (split view).";
+  wrapper.title = "Drag to move, drag the corner to resize, click to switch audio here.";
+  wrapper.style.touchAction = "none";
 
   const video = document.createElement("video");
   video.autoplay = true;
@@ -127,7 +244,7 @@ function buildTile(tab) {
   });
   const liveBadge = document.createElement("button");
   liveBadge.className = "live-badge";
-  liveBadge.title = "Click to mark as Live (never paused) or VOD (paused while not in the main slot)";
+  liveBadge.title = "Click to mark as Live (never paused) or VOD (paused while not audio-focused)";
   liveBadge.addEventListener("click", (e) => {
     e.stopPropagation();
     const entry = entries.get(tab.id);
@@ -135,23 +252,10 @@ function buildTile(tab) {
     updateLiveBadge(entry);
     syncPlayback(tab.id);
   });
+  label.append(favicon, title, liveBadge, removeBtn);
 
-  // Discoverable alternative to the shift+click split-view shortcut — hidden
-  // via CSS on the actual audio-focused tile (toggling it there is a no-op,
-  // see toggleSplit()), shown everywhere else including on the split tile
-  // itself so it doubles as the "remove from split" control.
-  const splitBtn = document.createElement("button");
-  splitBtn.className = "split-btn";
-  splitBtn.textContent = "⧉";
-  splitBtn.title = "Also show this large, alongside the audio-focused tile (split view)";
-  splitBtn.addEventListener("click", (e) => {
-    e.stopPropagation();
-    toggleSplit(tab.id);
-  });
-
-  label.append(favicon, title, liveBadge, splitBtn, removeBtn);
-
-  // Only shown/usable on the main (hot) tile — CSS hides this on thumbnails.
+  // Only shown/usable on the hot (audio-focused) tile — CSS hides this
+  // elsewhere.
   const mainControls = document.createElement("div");
   mainControls.className = "main-controls";
 
@@ -173,6 +277,7 @@ function buildTile(tab) {
   volumeSlider.step = "0.01";
   volumeSlider.value = "1";
   volumeSlider.addEventListener("click", (e) => e.stopPropagation());
+  volumeSlider.addEventListener("pointerdown", (e) => e.stopPropagation());
   volumeSlider.addEventListener("input", (e) => {
     video.volume = Number(e.target.value);
   });
@@ -215,17 +320,23 @@ function buildTile(tab) {
   });
   wrapper.appendChild(connectingOverlay);
 
-  wrapper.addEventListener("click", (e) => {
+  const resizeHandle = document.createElement("div");
+  resizeHandle.className = "resize-handle";
+  resizeHandle.textContent = "⤡";
+  resizeHandle.title = "Drag to resize";
+  resizeHandle.style.touchAction = "none";
+  wrapper.appendChild(resizeHandle);
+
+  wrapper.addEventListener("pointerdown", (e) => {
     const entry = entries.get(tab.id);
-    if (!entry?.stream) return;
-    if (e.shiftKey) {
-      toggleSplit(tab.id);
-    } else {
-      promoteToHot(tab.id);
-    }
+    if (entry) startDrag(entry, e);
+  });
+  resizeHandle.addEventListener("pointerdown", (e) => {
+    const entry = entries.get(tab.id);
+    if (entry) startResize(entry, e);
   });
 
-  return { wrapper, video, connectingOverlay, liveBadge, hotkeyBadge, splitBtn };
+  return { wrapper, video, connectingOverlay, liveBadge, hotkeyBadge, resizeHandle };
 }
 
 // Pausing a VOD tile also pauses its real source tab (so playback position
@@ -274,10 +385,10 @@ function updateLiveBadge(entry) {
   }
 }
 
-// VOD tabs get paused while demoted and resumed when promoted, since you can
-// pick up a recording where you left off. Live tabs are left alone — they
-// keep running in the background regardless of hot/cold state, since the
-// whole point is to not miss anything live.
+// VOD tabs get paused while not audio-focused and resumed when promoted,
+// since you can pick up a recording where you left off. Live tabs are left
+// alone — they keep running in the background regardless of hot/cold
+// state, since the whole point is to not miss anything live.
 function setTabPlayback(tabId, shouldPlay) {
   return chrome.scripting
     .executeScript({
@@ -293,13 +404,10 @@ function setTabPlayback(tabId, shouldPlay) {
 function syncPlayback(tabId) {
   const entry = entries.get(tabId);
   if (!entry || entry.isLive !== false) return;
-  // Based on appliedShown (hot OR split), not just hot — a VOD tile pinned
-  // to the split slot is still being watched and shouldn't auto-pause just
-  // because it isn't the audio-focused one. Demoting out of the stage
-  // entirely always pauses; being shown again only resumes if the user
-  // didn't explicitly pause it themselves (a manual pause survives a swap
-  // away and back, rather than being silently overridden).
-  const shouldPlay = entry.appliedShown === true && !entry.userPaused;
+  // Demoting always pauses; promoting only resumes if the user didn't
+  // explicitly pause it themselves (a manual pause survives being demoted
+  // and re-promoted, rather than being silently overridden).
+  const shouldPlay = entry.appliedHot === true && !entry.userPaused;
   setTabPlayback(tabId, shouldPlay);
 }
 
@@ -467,90 +575,59 @@ async function untrackTab(tabId) {
   entries.delete(tabId);
   entry?.wrapper.remove();
   tabOrder = tabOrder.filter((id) => id !== tabId);
-  if (splitTabId === tabId) splitTabId = null;
   renumberHotkeys();
   sendMessage({ type: "REMOVE_TAB", tabId });
 }
 
 function promoteToHot(tabId) {
-  // Clicking the current split partner while split is active should swap
-  // audio between the two tiles already shown side by side — not leave
-  // splitTabId stale, pointing at a tile that's now also hot. That bug
-  // used to collapse #main-stage down to one tile while its "split" class
-  // (and that tile's 50%-width split styling) stuck around, rendering it
-  // centered and half-width instead of back to normal.
-  if (splitTabId !== null && tabId === splitTabId) {
-    splitTabId = hotTabId;
-  }
   sendMessage({ type: "SET_HOT", tabId });
   // Optimistic local update; STATE_CHANGED will confirm/correct it.
   hotTabId = tabId;
   applyHotness();
 }
 
-// A tile already promoted to audio-focus can't also be the split partner —
-// it's already shown large, and audio focus is set via a plain click (or,
-// if it's the current split partner, via promoteToHot()'s swap above).
-function toggleSplit(tabId) {
-  if (tabId === hotTabId) return;
-  splitTabId = splitTabId === tabId ? null : tabId;
-  applyHotness();
-}
-
 function applyHotness() {
-  // Iterates tabOrder (not entries' Map insertion order) so DOM placement
-  // stays consistent with hotkey numbering — appendChild on an
-  // already-attached node moves it, so walking tiles in tabOrder naturally
-  // keeps both #main-stage and #thumb-strip sorted to match.
   for (const tabId of tabOrder) {
     const entry = entries.get(tabId);
     if (!entry) continue;
 
-    const isHot = tabId === hotTabId; // the one with audio
-    const isSplit = tabId === splitTabId; // optional second large-but-muted slot
-    const isShown = isHot || isSplit; // placed in #main-stage at all
-    const hotChanged = entry.appliedHot !== isHot;
-    const shownChanged = entry.appliedShown !== isShown;
+    const isHot = tabId === hotTabId;
+    const changed = entry.appliedHot !== isHot;
     entry.appliedHot = isHot;
-    entry.appliedShown = isShown;
 
     entry.video.muted = !isHot;
-    entry.wrapper.classList.toggle("split-tile", isSplit);
-    entry.splitBtn.classList.toggle("active", isSplit);
-    (isShown ? mainStage : thumbStrip).appendChild(entry.wrapper);
+    entry.wrapper.classList.toggle("hot", isHot);
 
     // Flipping .muted doesn't reliably resume playback under Chrome's
     // autoplay policy — an explicit .play() made synchronously within the
     // user's click is what actually works. Skip it if the user explicitly
     // paused this tile themselves (see syncPlayback for the source-tab side
-    // of that same rule). Gated on becoming audio-focused specifically,
-    // since a muted tile autoplays fine without this nudge.
-    if (isHot && hotChanged && !entry.userPaused) {
+    // of that same rule).
+    if (isHot && changed && !entry.userPaused) {
       entry.video.play().catch(() => {});
     }
 
     if (entry.stream) {
       const track = entry.stream.getVideoTracks()[0];
-      track?.applyConstraints(isShown ? HOT_CONSTRAINTS : coldConstraints).catch(() => {
+      track?.applyConstraints(isHot ? HOT_CONSTRAINTS : coldConstraints).catch(() => {
         // Best-effort — some tab sources ignore constraint changes mid-stream.
       });
     }
 
-    if (shownChanged) syncPlayback(tabId);
+    if (changed) syncPlayback(tabId);
   }
-  mainStage.classList.toggle("split", splitTabId !== null);
   renderEmptyState();
 }
 
 function renderEmptyState() {
   const hasAny = entries.size > 0;
-  let empty = mainStage.querySelector(".empty-state");
+  let empty = stage.querySelector(".empty-state");
   if (!hasAny && !empty) {
     empty = document.createElement("div");
     empty.className = "empty-state";
     empty.textContent =
       'No tracked tabs yet — switch to a tab and click the toolbar icon, or right-click it and choose "Track this tab in Media Multiwatch."';
-    mainStage.appendChild(empty);
+    stage.appendChild(empty);
   } else if (hasAny && empty) {
     empty.remove();
   }
@@ -559,7 +636,6 @@ function renderEmptyState() {
 async function reconcile(state) {
   hotTabId = state.hotTabId;
   tabOrder = state.trackedTabs.map((t) => t.id);
-  if (splitTabId !== null && !tabOrder.includes(splitTabId)) splitTabId = null;
 
   // Remove tiles for tabs no longer tracked.
   for (const tabId of [...entries.keys()]) {
@@ -572,12 +648,10 @@ async function reconcile(state) {
   }
 
   // Add tiles for newly tracked tabs, and start capturing immediately so
-  // media is already live by the time you click a thumbnail to swap to it.
-  // Placement into #main-stage/#thumb-strip happens uniformly below, via
-  // applyHotness() — appendChild works fine on a still-detached node too.
+  // media is already live by the time you click one to switch audio to it.
   for (const tab of state.trackedTabs) {
     if (entries.has(tab.id)) continue;
-    const { wrapper, video, connectingOverlay, liveBadge, hotkeyBadge, splitBtn } = buildTile(tab);
+    const { wrapper, video, connectingOverlay, liveBadge, hotkeyBadge, resizeHandle } = buildTile(tab);
     const entry = {
       tab,
       wrapper,
@@ -585,16 +659,19 @@ async function reconcile(state) {
       connectingOverlay,
       liveBadge,
       hotkeyBadge,
-      splitBtn,
+      resizeHandle,
+      rect: clampRect(defaultRect(entries.size)),
       stream: null,
       capturing: false,
       isLive: null,
       appliedHot: undefined,
-      appliedShown: undefined,
       userPaused: false,
     };
     entries.set(tab.id, entry);
     updateLiveBadge(entry);
+    stage.appendChild(wrapper);
+    applyRect(entry);
+    bringToFront(entry);
     startCapture(tab.id);
   }
 

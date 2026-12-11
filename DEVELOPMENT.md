@@ -42,24 +42,32 @@ the original architecture/feasibility writeup.
   `video.requestFullscreen()` on the `<video>` element itself rather than
   the page, so it shows just the media (scaled/letterboxed to fit), not the
   rest of the viewer UI.
-- **Layout**: the main video fills the full stage (no more hard-coded
-  `max-width`); a **Thumbnails** dropdown in the toolbar switches the
-  thumbnail strip between **Below** (its own row), **Overlay bottom**, and
-  **Overlay left** — the overlay modes float thumbnails over the main
-  video's own letterboxed black space instead of reserving dedicated
-  layout space for them, so the video gets the full stage either way. The
-  choice persists via `localStorage`. Note: with a very wide/short window
-  and 16:9 content, `object-fit: contain` will still letterbox left/right
-  no matter what — that's a consequence of preserving aspect ratio without
-  cropping, not something layout space alone can fix. **Every tile's title
-  bar** (favicon/title/LIVE-VOD badge/split/remove, plus the main view's
-  play/pause/volume/fullscreen bar) is hover-revealed — hidden until you
-  hover that tile — so a thumbnail's title doesn't sit permanently over
-  part of the preview, and an overlaid thumbnail strip doesn't have to
-  fight it for the same space. The overlay modes have no background behind
-  the strip — each thumbnail tile already has its own opaque background,
-  so a strip-level background was just extra dimming/a solid box nobody
-  asked for.
+- **Freeform canvas layout**: every tile lives directly in `#stage` at an
+  absolute `{x, y, w, h}` (`entry.rect`), applied as inline
+  `left`/`top`/`width`/`height`. Dragging a tile's body moves it
+  (`startDrag`, Pointer Events with `setPointerCapture`); dragging its
+  corner `.resize-handle` resizes it (`startResize`, which
+  `stopPropagation`s on its own `pointerdown` so it doesn't also start a
+  drag). A 3px movement threshold tells a genuine click (swap audio focus)
+  apart from a real drag (suppress the swap). Whichever tile you last
+  touched (drag, resize, or click) is brought to front via a monotonically
+  increasing `topZ` z-index counter. New tiles are placed in a simple grid
+  next to the first one (`defaultRect`); `clampRect` keeps every tile
+  within the stage bounds and above a `160×90` minimum size. This
+  supersedes the old fixed main-view/thumbnail-strip split and the
+  dedicated "split view" toggle entirely — resizing two tiles to sit side
+  by side *is* split view, generalized to any number of tiles at any size.
+  **Every tile's title bar** (favicon/title/LIVE-VOD badge/remove, plus the
+  audio-focused tile's play/pause/volume/fullscreen bar) is still
+  hover-revealed — hidden until you hover that tile — so it doesn't sit
+  permanently over part of the preview. The resize handle shifts up
+  (`bottom: 28px`) while the title bar is visible so the two don't overlap
+  and compete for clicks.
+- **Collapsible toolbar**: `#toolbar-toggle` is a small always-visible
+  button (fixed position, a sibling of `#toolbar` so it stays clickable
+  even when the toolbar itself is hidden) that toggles a `.hidden` class on
+  the toolbar. State persists via `localStorage`
+  (`multiwatch:toolbarHidden`).
 - **Thumbnail quality** is a toolbar dropdown (Low/Medium/High —
   resolution+framerate presets, Low = 320×180@8fps default, High =
   640×360@30fps), persisted via `localStorage`. Defaults to Low on
@@ -93,28 +101,8 @@ the original architecture/feasibility writeup.
   9th don't get a hotkey. `ArrowRight`/`ArrowLeft` cycle audio focus to the
   next/previous tab in that same order, wrapping around and skipping
   anything not attached yet. Hotkey slots are fixed at track order and
-  aren't currently reorderable — an earlier drag-to-reorder feature was
-  removed because making every tile `draggable` interfered with dragging
-  the volume slider's `<input type="range">` thumb inside it.
-- **Split view**: click the ⧉ button on a thumbnail (next to the LIVE/VOD
-  badge — appears on hover, same as the rest of the title bar) to also
-  show it large alongside the audio-focused tile, side by side, instead of
-  only ever showing one tile at a time. Shift+click a thumbnail does the
-  same thing, as a shortcut. The split tile stays muted (there's still
-  only one audio source) but gets full `HOT_CONSTRAINTS` quality like the
-  main tile, and a VOD split tile won't auto-pause just for not being the
-  audio-focused one — being visibly shown is what matters for that, not
-  which one has sound. **Plain-clicking either of the two tiles shown in
-  split mode swaps audio focus between them** — both stay visible side by
-  side, only who has sound changes. Only the dedicated ⧉ button (now
-  highlighted blue on the split tile) or shift+clicking a different
-  thumbnail actually exits split. The split tile itself is marked with a
-  blue outline. (An earlier version routed every plain click through
-  `promoteToHot()` unconditionally, which left `splitTabId` stuck pointing
-  at a tile that had just also become hot — `#main-stage` kept its 2-up
-  split layout with only one tile left in it, rendering centered and
-  half-width instead of back to normal. `promoteToHot()` now detects
-  clicking the current split partner and swaps roles instead.)
+  aren't currently reorderable — slot order is independent of a tile's
+  on-screen position, which you're now free to drag anywhere.
 - **Stale-capture detection**: a navigation on a tracked tab invalidates
   `tabCapture`'s per-tab grant for it — the capture just dies. Previously
   this left a frozen/stale frame with no indication anything was wrong.
@@ -176,8 +164,8 @@ grid doesn't work, etc.).
 
 `test/smoke.mjs` is a Playwright-driven regression test for the
 tab-tracking and click-to-swap DOM mechanics (tile rendering, mute-flag
-flipping, promotion/demotion, split view, hotkeys, etc). Run with
-`npm install && npm test`.
+flipping, promotion/demotion, drag/resize, toolbar collapse, hotkeys,
+etc). Run with `npm install && npm test`.
 
 It intentionally can't verify a real `chrome.tabCapture` success end-to-end
 — that requires an actual user gesture on real browser UI (the toolbar icon
@@ -193,8 +181,9 @@ is still required to confirm real capture actually works end to end.
 This has been smoke-tested against a real Chromium instance (headed, via
 Playwright). What's confirmed working: the extension loads cleanly under
 Manifest V3, tab tracking/removal, the click-to-swap DOM/mute mechanics,
-split view, hotkeys, and the LIVE/VOD pause-on-demote logic all behave
-correctly (see `test/smoke.mjs`). Several of these are verified by
+freeform drag/resize, toolbar collapse, hotkeys, and the LIVE/VOD
+pause-on-demote logic all behave correctly (see `test/smoke.mjs`). Several
+of these are verified by
 stubbing `chrome.scripting.executeScript` to record calls, since real
 script injection hits the same real-gesture permission wall as
 `tabCapture` in an automated harness — so those confirm *our* decision
