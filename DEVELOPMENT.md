@@ -171,6 +171,82 @@ the original architecture/feasibility writeup.
   mid-flight, silently dropping the pause. `untrackTab()` `await`s it
   first.
 
+## Phone remote
+
+Click "📱 Phone remote" in the toolbar for a QR code; scanning it with a
+phone links it as a remote that can switch which tile has audio. This needed
+two things the extension itself can't provide on its own:
+
+- **Somewhere for the phone to load a page from.** A Chrome extension can't
+  run a server, and `chrome-extension://` URLs aren't reachable outside the
+  browser that installed it — so the phone side has to be a separately
+  hosted page. That's `remote/` in this repo: a small, generic static site
+  (no build step) meant to be deployed once (e.g. to Vercel) and shared by
+  every install of the extension, not redeployed per person. The specific
+  pairing is carried entirely in the URL's `?peer=` query param, not in
+  anything server-side.
+- **A way for the phone and the desktop viewer to talk in real time**, across
+  two different devices/networks. That's WebRTC (via the vendored
+  [PeerJS](https://peerjs.com) client, `libs/peerjs.min.js`), signaled
+  through PeerJS's free public broker at `0.peerjs.com`. Once connected, the
+  actual switch-hot messages go peer-to-peer — the broker only ever sees the
+  handshake. A restrictive NAT can fall back to relaying through PeerJS's
+  public TURN server (`turn.peerjs.com`); either way, nothing routed through
+  either server is video/audio, just a handful of small JSON messages (which
+  tab is in which numbered slot, which one is hot). This is disclosed in the
+  privacy policy as a third-party service the extension talks to when (and
+  only when) you open the pairing panel.
+
+**Flow**: clicking the toolbar button (`openRemotePairing()` in viewer.js)
+creates a `Peer()` lazily — not eagerly on every viewer load, so nothing
+reaches out to the broker unless you actually open the panel. Once PeerJS
+hands back an id (`peer.on("open")`), that id becomes the `?peer=` query
+param in a QR code (rendered locally via the vendored
+[qrcode-generator](https://github.com/kazuhikoarase/qrcode-generator),
+`libs/qrcode.js`, as an inline SVG — no network round-trip to generate it).
+`remote/app.js` reads that same param, calls `peer.connect(id)`, and once
+the resulting `DataConnection` is open, the desktop pushes
+`{type: "tabs", tabs: [{slot, title, hot, connected}, …]}` — the same
+track-order slot numbers the `1`-`9` hotkeys use — and listens for
+`{type: "switchHot", slot}` coming back, which maps straight onto the
+existing `tabOrder[slot - 1]` lookup and `promoteToHot()`, same as a hotkey
+press. `applyHotness()` re-pushes the tab list on every hot-state or
+tracked-tab-list change, so a connected phone stays in sync without polling.
+Only one phone is accepted at a time for now — a second pairing attempt
+while one's already connected is turned away.
+
+Closing the panel (✕) only hides it; the connection (and the `Peer`) stays
+alive in the background so you don't have to re-pair every time you glance
+at the panel. "Disconnect phone" actually tears down the connection and
+`Peer`, then immediately starts a fresh pairing (a new QR code) so the panel
+is never left in a dead state.
+
+**No new `manifest.json` permissions were needed** — the Chrome permission
+system (`permissions`/`host_permissions`) doesn't gate this; the browser's
+own Content-Security-Policy does. `manifest.json`'s
+`content_security_policy.extension_pages` has an explicit `connect-src`
+allowing `0.peerjs.com` (https + wss) and the `stun:`/`turn:`/`turns:`
+schemes — MV3's default extension-page CSP otherwise only restricts
+`script-src`/`object-src` to `'self'`, which is also why both libraries are
+vendored locally rather than loaded from a CDN (an MV3 extension page can't
+load a remote-hosted script at all, regardless of CSP).
+
+**Deploying your own `remote/`**: push it to any static host (Vercel's
+zero-config static import works with no `vercel.json` needed — just point
+the project root at `remote/`), then paste that URL into "Remote app URL" in
+the pairing panel (persisted via `localStorage`, so you only do this once).
+`DEFAULT_REMOTE_APP_URL` in viewer.js is a placeholder for whichever
+deployment this project ends up using as its shared default.
+
+**Testing**: real pairing can't be exercised by the automated suite any more
+than real `tabCapture` can — it needs two real devices and a real reachable
+broker. `window.Peer` is a classic-script global (same pattern as
+`resyncVideo`), so `test/smoke.mjs` stubs it with a fake `Peer`/
+`DataConnection` pair that drives the same `on("open")`/`on("connection")`/
+`on("data")` callback shape the real PeerJS gives, which verifies the
+pairing *logic* (what gets sent, what a `switchHot` message does) without
+needing real WebRTC/network access.
+
 ## Why this has to be a Chrome extension, not a web page
 
 `chrome.tabCapture` only works from an extension-origin page. A normal
@@ -232,5 +308,8 @@ less friction-prone.
 
 **The submission package should contain only the runtime files** —
 `manifest.json`, `background.js`, `viewer.html`, `viewer.css`, `viewer.js`,
-`icons/` — not `README.md`, `SPEC.md`, `DEVELOPMENT.md`, `test/`, or
-`package.json`. None of those are needed for the extension to run.
+`icons/`, `libs/` — not `README.md`, `SPEC.md`, `DEVELOPMENT.md`, `test/`,
+`package.json`, or `remote/`. None of those are needed for the extension to
+run — `remote/` in particular is the separate phone-remote companion site
+(see "Phone remote" above), deployed on its own, not bundled into the
+extension.

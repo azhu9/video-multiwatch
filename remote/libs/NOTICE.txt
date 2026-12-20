@@ -1,0 +1,2 @@
+peerjs.min.js is PeerJS (MIT License). See /libs/THIRD_PARTY_LICENSES.md at
+the root of this repository for the full license text.

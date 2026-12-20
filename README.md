@@ -23,6 +23,9 @@ Prime Video can't be captured — see [Known limitations](#known-limitations).)
   view (so you don't lose your place) and when you stop tracking a tab;
   live streams keep running in the background.
 - **Adjustable thumbnail quality**, from lightest load to sharpest image.
+- **Phone remote.** Click "📱 Phone remote" for a QR code; scan it to link
+  your phone and tap a tile there to switch audio to it, without reaching
+  for your keyboard/mouse.
 - **No Picture-in-Picture surprises, no auto-discarded tabs.** Tracked
   tabs are kept alive and prevented from popping into PiP on their own.
 

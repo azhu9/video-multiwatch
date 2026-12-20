@@ -93,6 +93,166 @@ function sendMessage(message) {
   return chrome.runtime.sendMessage(message);
 }
 
+// --- Phone remote pairing ---
+// A Chrome extension can't run its own server, so the phone side of this
+// can't be a page this extension serves — it has to be a separately hosted
+// companion site (see remote/ in this repo) that the phone's own browser
+// loads. Pairing itself is peer-to-peer WebRTC (PeerJS), signaled through
+// PeerJS's free public broker (0.peerjs.com): that broker only ever sees the
+// handshake, never the actual switch-hot messages once connected (though a
+// restrictive NAT can fall back to relaying the data through PeerJS's public
+// TURN server — see the privacy policy). Nothing here ever sends video or
+// audio anywhere; it's a handful of small JSON messages (which tab is in
+// which numbered slot, which one is hot) each way.
+const remotePairBtn = document.getElementById("remote-pair-btn");
+const remotePairPanel = document.getElementById("remote-pair-panel");
+const remotePairClose = document.getElementById("remote-pair-close");
+const remotePairStatus = document.getElementById("remote-pair-status");
+const remotePairQr = document.getElementById("remote-pair-qr");
+const remotePairUrlInput = document.getElementById("remote-pair-url");
+const remotePairCopyBtn = document.getElementById("remote-pair-copy");
+const remotePairDisconnectBtn = document.getElementById("remote-pair-disconnect");
+const remoteAppUrlInput = document.getElementById("remote-app-url");
+
+const REMOTE_APP_URL_KEY = "multiwatch:remoteAppUrl";
+// Placeholder until the companion site (remote/) is deployed somewhere —
+// see DEVELOPMENT.md. Anyone can override this to point at their own
+// deployment via the "Remote app URL" field; it's one generic static site
+// shared by every install, not tied to any one person's pairing.
+const DEFAULT_REMOTE_APP_URL = "https://multiwatch-remote.vercel.app/";
+
+function getRemoteAppUrl() {
+  try {
+    return localStorage.getItem(REMOTE_APP_URL_KEY) || DEFAULT_REMOTE_APP_URL;
+  } catch {
+    return DEFAULT_REMOTE_APP_URL;
+  }
+}
+
+let peer = null; // PeerJS Peer, created lazily on first "Phone remote" click
+let remoteConn = null; // the active DataConnection to a paired phone, if any
+let lastJoinUrl = null;
+
+function buildTabListMessage() {
+  return {
+    type: "tabs",
+    tabs: tabOrder
+      .map((tabId, i) => {
+        const entry = entries.get(tabId);
+        if (!entry) return null;
+        return {
+          slot: i + 1,
+          title: entry.tab.title || entry.tab.url || `Tab ${i + 1}`,
+          hot: tabId === hotTabId,
+          connected: !!entry.stream,
+        };
+      })
+      .filter(Boolean),
+  };
+}
+
+function pushRemoteState() {
+  if (remoteConn?.open) remoteConn.send(buildTabListMessage());
+}
+
+// The only message the phone ever sends back: "give this slot audio."
+// Mirrors the number-hotkey logic (tabOrder[slot - 1]) and the same
+// "only a tile whose capture has actually attached can be promoted" guard.
+function handleRemoteMessage(msg) {
+  if (!msg || msg.type !== "switchHot") return;
+  const tabId = tabOrder[msg.slot - 1];
+  const entry = tabId !== undefined ? entries.get(tabId) : undefined;
+  if (entry?.stream) promoteToHot(tabId);
+}
+
+function renderPairingQr(joinUrl) {
+  const qr = qrcode(0, "M");
+  qr.addData(joinUrl);
+  qr.make();
+  remotePairQr.innerHTML = qr.createSvgTag(4);
+  remotePairUrlInput.value = joinUrl;
+}
+
+function updateRemotePairUi() {
+  if (remoteConn?.open) {
+    remotePairStatus.textContent = "Phone connected.";
+    remotePairQr.innerHTML = "";
+    remotePairUrlInput.value = "";
+    remotePairDisconnectBtn.classList.remove("hidden");
+    pushRemoteState();
+  } else if (lastJoinUrl) {
+    remotePairStatus.textContent = "Waiting for phone to connect…";
+    renderPairingQr(lastJoinUrl);
+    remotePairDisconnectBtn.classList.add("hidden");
+  } else {
+    remotePairStatus.textContent = "Starting…";
+    remotePairDisconnectBtn.classList.add("hidden");
+  }
+}
+
+function openRemotePairing() {
+  remotePairPanel.classList.remove("hidden");
+  if (peer) {
+    // Already pairing or paired — just show the existing state rather than
+    // generating a fresh code (which would orphan a phone mid-scan).
+    updateRemotePairUi();
+    return;
+  }
+  remotePairStatus.textContent = "Starting…";
+  remotePairQr.innerHTML = "";
+  remotePairUrlInput.value = "";
+
+  peer = new Peer();
+  peer.on("open", (id) => {
+    const base = getRemoteAppUrl().replace(/\/?$/, "/");
+    lastJoinUrl = `${base}?peer=${encodeURIComponent(id)}`;
+    updateRemotePairUi();
+  });
+  peer.on("connection", (conn) => {
+    if (remoteConn) {
+      conn.close(); // one phone at a time, for now
+      return;
+    }
+    remoteConn = conn;
+    conn.on("open", updateRemotePairUi);
+    conn.on("data", handleRemoteMessage);
+    conn.on("close", () => {
+      if (remoteConn === conn) remoteConn = null;
+      updateRemotePairUi();
+    });
+  });
+  peer.on("error", (err) => {
+    console.error("Phone remote pairing error", err);
+    remotePairStatus.textContent = "Connection error — check your internet connection and try again.";
+  });
+}
+
+function disconnectRemote() {
+  remoteConn?.close();
+  remoteConn = null;
+  peer?.destroy();
+  peer = null;
+  lastJoinUrl = null;
+  openRemotePairing(); // immediately offer a fresh pairing code
+}
+
+remotePairBtn.addEventListener("click", openRemotePairing);
+remotePairClose.addEventListener("click", () => remotePairPanel.classList.add("hidden"));
+remotePairCopyBtn.addEventListener("click", () => {
+  remotePairUrlInput.select();
+  navigator.clipboard?.writeText(remotePairUrlInput.value).catch(() => {});
+});
+remotePairDisconnectBtn.addEventListener("click", disconnectRemote);
+remoteAppUrlInput.addEventListener("change", (e) => {
+  const url = e.target.value.trim() || DEFAULT_REMOTE_APP_URL;
+  try {
+    localStorage.setItem(REMOTE_APP_URL_KEY, url);
+  } catch {
+    // Ignore — just won't persist.
+  }
+});
+remoteAppUrlInput.value = getRemoteAppUrl();
+
 // --- Freeform layout: drag to move, drag the corner handle to resize ---
 // This replaces the old fixed main-stage/thumbnail-strip split and the
 // dedicated "split view" toggle entirely. Showing two (or more) tiles large
@@ -641,6 +801,7 @@ function applyHotness() {
     if (changed) syncPlayback(tabId);
   }
   renderEmptyState();
+  pushRemoteState();
 }
 
 function renderEmptyState() {

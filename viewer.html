@@ -18,10 +18,37 @@
           <option value="high">High (smoothest, heaviest load)</option>
         </select>
       </label>
+      <button id="remote-pair-btn" title="Link a phone to switch which tile has audio">📱 Phone remote</button>
     </header>
+
+    <div id="remote-pair-panel" class="hidden">
+      <div id="remote-pair-panel-inner">
+        <button id="remote-pair-close" title="Close">✕</button>
+        <h2>Phone remote</h2>
+        <p id="remote-pair-status">Starting…</p>
+        <div id="remote-pair-qr"></div>
+        <p class="remote-pair-hint">Scan with your phone's camera, or open this link:</p>
+        <div id="remote-pair-url-row">
+          <input id="remote-pair-url" type="text" readonly />
+          <button id="remote-pair-copy">Copy</button>
+        </div>
+        <button id="remote-pair-disconnect" class="hidden">Disconnect phone</button>
+        <details id="remote-app-settings">
+          <summary>Remote app URL</summary>
+          <p class="remote-pair-hint">
+            Where the phone page itself is hosted — a small companion site,
+            separate from this extension. Change this if you're running your
+            own deployment.
+          </p>
+          <input id="remote-app-url" type="text" />
+        </details>
+      </div>
+    </div>
 
     <div id="stage"></div>
 
+    <script src="libs/peerjs.min.js"></script>
+    <script src="libs/qrcode.js"></script>
     <script src="viewer.js"></script>
   </body>
 </html>

@@ -186,6 +186,110 @@ async function main() {
   await viewer.locator(`.tile[data-tab-id="${tabBId}"]`).click();
   await viewer.waitForTimeout(300);
 
+  // --- Phone remote pairing ---
+  // The real PeerJS public broker isn't reachable from this harness (no
+  // network access to it here, and it'd be flaky/slow to depend on even
+  // where it is), so stub window.Peer — a classic-script global, same as
+  // resyncVideo above — with a fake that never leaves the page, and drive
+  // the same "open"/"connection"/"data" callback shape the real PeerJS
+  // Peer/DataConnection give viewer.js. This verifies *our* pairing logic
+  // (what we send, what we do with what we receive), not that WebRTC itself
+  // works end to end.
+  await viewer.evaluate(() => {
+    class FakeConn {
+      constructor() {
+        this.open = true;
+        this.sent = [];
+        this._dataHandlers = [];
+      }
+      on(event, cb) {
+        if (event === "open") cb();
+        else if (event === "data") this._dataHandlers.push(cb);
+      }
+      send(msg) {
+        this.sent.push(msg);
+      }
+      close() {
+        this.open = false;
+      }
+      emitData(msg) {
+        this._dataHandlers.forEach((cb) => cb(msg));
+      }
+    }
+    class FakePeer {
+      constructor() {
+        this._handlers = {};
+        window.__fakePeerInstances = window.__fakePeerInstances || [];
+        window.__fakePeerInstances.push(this);
+        setTimeout(() => this._handlers.open?.("FAKE-PEER-ID"), 0);
+      }
+      on(event, cb) {
+        this._handlers[event] = cb;
+      }
+      destroy() {
+        this.destroyed = true;
+      }
+      simulateConnection() {
+        const conn = new FakeConn();
+        this._handlers.connection?.(conn);
+        return conn;
+      }
+    }
+    window.Peer = FakePeer;
+  });
+
+  await viewer.locator("#remote-pair-btn").click();
+  await viewer.waitForTimeout(100);
+  const panelVisible = await viewer
+    .locator("#remote-pair-panel")
+    .evaluate((el) => !el.classList.contains("hidden"));
+  assert(panelVisible, "pairing panel should open");
+  const joinUrl = await viewer.locator("#remote-pair-url").inputValue();
+  assert(joinUrl.includes("?peer=FAKE-PEER-ID"), `expected join url to include fake peer id, got "${joinUrl}"`);
+  const qrHtml = await viewer.locator("#remote-pair-qr").innerHTML();
+  assert(qrHtml.includes("<svg"), "QR code should render as an svg");
+
+  // Simulate a phone connecting.
+  await viewer.evaluate(() => {
+    const peerInstance = window.__fakePeerInstances[window.__fakePeerInstances.length - 1];
+    window.__fakeConn = peerInstance.simulateConnection();
+  });
+  await viewer.waitForTimeout(100);
+  const connectedStatus = await viewer.locator("#remote-pair-status").textContent();
+  assert(connectedStatus.includes("Phone connected"), `expected connected status, got "${connectedStatus}"`);
+  let sentMsgs = await viewer.evaluate(() => window.__fakeConn.sent);
+  const tabsMsg = sentMsgs.find((m) => m.type === "tabs");
+  assert(tabsMsg, "connecting should push the initial tab list");
+  const slotA = tabsMsg.tabs.find((t) => t.title === "Test Stream A")?.slot;
+  assert(slotA !== undefined, "tabA should be in the pushed tab list");
+  assert(
+    tabsMsg.tabs.find((t) => t.slot === slotA).hot === false,
+    "tabA should be reported as not-hot (tabB is hot at this point)"
+  );
+
+  // Simulate the phone tapping tabA's tile.
+  await viewer.evaluate((slot) => window.__fakeConn.emitData({ type: "switchHot", slot }), slotA);
+  await viewer.waitForTimeout(300);
+  const hotAfterRemoteSwitch = await viewer.evaluate(() => document.querySelector(".tile.hot")?.dataset.tabId);
+  assert(hotAfterRemoteSwitch === String(tabAId), "a switchHot message from the phone should promote that tile");
+
+  // Disconnecting tears down the old peer and immediately offers a new code.
+  await viewer.locator("#remote-pair-disconnect").click();
+  await viewer.waitForTimeout(100);
+  const oldPeerDestroyed = await viewer.evaluate(
+    () => window.__fakePeerInstances[window.__fakePeerInstances.length - 2].destroyed
+  );
+  assert(oldPeerDestroyed, "disconnecting should destroy the old peer");
+  await viewer.waitForTimeout(100);
+  const newJoinUrl = await viewer.locator("#remote-pair-url").inputValue();
+  assert(newJoinUrl.includes("?peer=FAKE-PEER-ID"), "disconnecting should immediately generate a fresh pairing code");
+  await viewer.locator("#remote-pair-close").click();
+  console.log("Phone remote pairing: PASS");
+
+  // Restore the pre-existing state the tests below assume (tabB hot).
+  await viewer.locator(`.tile[data-tab-id="${tabBId}"]`).click();
+  await viewer.waitForTimeout(300);
+
   // --- Live/VOD pause-on-demote behavior ---
   // chrome.scripting.executeScript would hit the same real-gesture permission
   // wall as tabCapture in this harness, so stub it to record calls and verify
