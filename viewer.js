@@ -356,23 +356,34 @@ function togglePlayPause(tabId) {
   }
 }
 
-// Manual fix for audio/video drift: on a long-running live MediaStream,
+// Fix for audio/video drift: on a long-running live MediaStream,
 // concurrent-decode load (several background captures at once) can cause
 // the video pipeline to fall behind real time, with no automatic catch-up —
 // browsers don't aggressively frame-drop a live MediaStream to re-sync it.
 // Re-attaching srcObject drops any backlog and snaps the video back to the
 // stream's current live frame. We can't reliably *detect* drift from JS
 // (no clean way to compare audio vs. video presentation position across an
-// arbitrary tabCapture stream), so this is a manual "fix it now" button
-// rather than something automatic.
+// arbitrary tabCapture stream), so we can't correct it continuously in the
+// background either — this also runs once automatically right as a tile is
+// promoted to hot (see applyHotness), since that's the one moment we know
+// for certain a fresh sync point is worth the brief reconnect: switching
+// audio to a tile that's been sitting cold (and possibly drifting, each
+// time its video track got reconstrained) for a while is exactly when
+// accumulated drift becomes audible. This button covers everything else —
+// drift that accumulates during a long stretch of staying on the same tile.
 function resyncVideo(tabId) {
   const entry = entries.get(tabId);
   if (!entry || !entry.stream) return;
   const wasMuted = entry.video.muted;
+  // A reattach must not resume a tile the user (or auto-pause-on-demote)
+  // deliberately paused — togglePlayPause() decides which way to toggle
+  // from entry.video.paused, so forcing playback here would silently flip
+  // that state out from under it.
+  const wasPlaying = !entry.video.paused;
   entry.video.srcObject = null;
   entry.video.srcObject = entry.stream;
   entry.video.muted = wasMuted;
-  entry.video.play().catch(() => {});
+  if (wasPlaying) entry.video.play().catch(() => {});
 }
 
 function updateLiveBadge(entry) {
@@ -598,19 +609,32 @@ function applyHotness() {
     entry.video.muted = !isHot;
     entry.wrapper.classList.toggle("hot", isHot);
 
-    // Flipping .muted doesn't reliably resume playback under Chrome's
-    // autoplay policy — an explicit .play() made synchronously within the
-    // user's click is what actually works. Skip it if the user explicitly
-    // paused this tile themselves (see syncPlayback for the source-tab side
-    // of that same rule).
-    if (isHot && changed && !entry.userPaused) {
-      entry.video.play().catch(() => {});
-    }
+    const track = entry.stream?.getVideoTracks()[0];
+    const constraintsApplied = track
+      ? track.applyConstraints(isHot ? HOT_CONSTRAINTS : coldConstraints).catch(() => {
+          // Best-effort — some tab sources ignore constraint changes mid-stream.
+        })
+      : Promise.resolve();
 
-    if (entry.stream) {
-      const track = entry.stream.getVideoTracks()[0];
-      track?.applyConstraints(isHot ? HOT_CONSTRAINTS : coldConstraints).catch(() => {
-        // Best-effort — some tab sources ignore constraint changes mid-stream.
+    // Promoting a tile re-syncs it before handing it audio, rather than
+    // resuming whatever drift piled up while it sat cold: a cold tile's
+    // video track was just reconfigured to a different resolution/frame
+    // rate above, and under concurrent-decode load that renegotiation is
+    // exactly where the video pipeline tends to fall behind real time (the
+    // audio track isn't touched by it and keeps flowing at full rate
+    // regardless) — the same root cause resyncVideo()'s doc comment
+    // describes for drift during a long hot stretch, just triggered here
+    // instead of waiting for a manual click. Reattaching after the
+    // constraints resolve (not before) avoids reattaching to a stream
+    // that's still mid-renegotiation. Flipping .muted doesn't reliably
+    // resume playback under Chrome's autoplay policy either way — an
+    // explicit .play() is what actually works, skipped if the user
+    // explicitly paused this tile themselves (see syncPlayback for the
+    // source-tab side of that same rule).
+    if (isHot && changed) {
+      constraintsApplied.then(() => {
+        if (entry.appliedHot && entry.stream) resyncVideo(tabId);
+        if (!entry.userPaused) entry.video.play().catch(() => {});
       });
     }
 

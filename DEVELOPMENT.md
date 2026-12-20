@@ -75,20 +75,39 @@ the original architecture/feasibility writeup.
   CPU/GPU-heavy, and that contention is the most likely cause of A/V
   drift on weaker devices (see the resync button below) — cranking this
   up is an explicit opt-in, not a free smoothness win.
-- **Manual resync button** (↻, next to fullscreen on the main view) for
-  audio/video drift. On a long-running live `MediaStream`, concurrent
-  decode load can make the video pipeline fall behind real time with no
-  automatic catch-up — browsers don't aggressively frame-drop a live
-  stream to re-sync it. The button re-attaches `srcObject`, which drops
-  any buffered backlog and snaps the video back to the stream's current
-  live frame. This is deliberately a manual fix rather than automatic:
-  there's no clean way to detect drift from JS (no way to compare audio
-  vs. video presentation position across an arbitrary `tabCapture`
-  stream), so if you notice lag, click it; if drift keeps recurring,
-  lowering thumbnail quality (above) or the number of concurrently
-  tracked tabs is the more durable fix, since the root cause is almost
-  always resource contention on that specific device, not something this
-  button can address at its source.
+- **Audio/video sync**: `resyncVideo()` (shared by the manual button and
+  the automatic trigger below) re-attaches `srcObject`, which drops any
+  buffered backlog in the video pipeline and snaps it back to the stream's
+  current live frame, fixing it up against the audio track (which isn't
+  touched by any of this and keeps flowing at full rate regardless). Two
+  triggers:
+  - **Automatic, on promote.** `applyHotness()` resyncs a tile right after
+    it's promoted to hot, once its video track's `applyConstraints` call
+    (dropping cold-tier down-scaling and switching it to full
+    `HOT_CONSTRAINTS`) resolves. This is the main fix for drift: a cold
+    tile's video track gets reconstrained every time hotness flips, and
+    under concurrent-decode load that renegotiation is exactly where the
+    video pipeline tends to fall behind real time — previously that drift
+    would just carry over silently the moment you gave the tile audio.
+    Resyncing right there means you always start from a clean sync point
+    the instant a tile starts making sound, rather than whatever offset
+    had piled up while it sat cold and unwatched. (Re-promoting an
+    already-hot tile is a no-op — nothing changed, so nothing resyncs.)
+    `resyncVideo()` only resumes playback if the tile was already playing
+    before the reattach — it must not silently un-pause a tile the user,
+    or auto-pause-on-demote, deliberately paused, since `togglePlayPause()`
+    decides which way to toggle from `video.paused`.
+  - **Manual button** (↻, next to fullscreen on the main view), for drift
+    that accumulates during a long stretch of staying on the same hot
+    tile — something that hasn't been promoted recently never gets the
+    automatic trigger above. There's still no clean way to detect drift
+    from JS itself (no way to compare audio vs. video presentation
+    position across an arbitrary `tabCapture` stream), so this remains a
+    manual "fix it now" click rather than something continuously
+    self-correcting. If it keeps recurring, lowering thumbnail quality
+    (above) or the number of concurrently tracked tabs is the more durable
+    fix, since the root cause is almost always resource contention on that
+    specific device.
 - **Number-key hotkeys**: press `1`-`9` anywhere in the viewer to jump
   straight to that tracked tab's slot, shown as a small number badge in
   each tile's top-left corner. Slots are assigned by **track order**

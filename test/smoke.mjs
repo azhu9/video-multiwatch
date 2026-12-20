@@ -150,6 +150,42 @@ async function main() {
 
   console.log("Tile/swap mechanics: PASS");
 
+  // --- Auto-resync on promote (A/V drift fix) ---
+  // resyncVideo() is a plain top-level function declaration in a classic
+  // (non-module) script, so it's reachable as window.resyncVideo — wrap it
+  // to record calls without touching its behavior.
+  await viewer.evaluate(() => {
+    window.__resyncCalls = [];
+    const orig = window.resyncVideo;
+    window.resyncVideo = (tabId) => {
+      window.__resyncCalls.push(tabId);
+      return orig(tabId);
+    };
+  });
+  // tabB is hot at this point (promoted above). Promote tabA (currently
+  // cold) back to hot — applyHotness() should resync it once its video
+  // track's constraints resolve.
+  await viewer.locator(`.tile[data-tab-id="${tabAId}"]`).click();
+  await viewer.waitForTimeout(300);
+  const resyncCalls = await viewer.evaluate(() => window.__resyncCalls);
+  assert(
+    resyncCalls.includes(String(tabAId)) || resyncCalls.includes(tabAId),
+    "promoting a tile to hot should auto-resync it"
+  );
+  // Promoting the already-hot tile again (no change) should not resync.
+  await viewer.evaluate(() => (window.__resyncCalls = []));
+  await viewer.locator(`.tile[data-tab-id="${tabAId}"]`).click();
+  await viewer.waitForTimeout(300);
+  const noopResyncCalls = await viewer.evaluate(() => window.__resyncCalls);
+  assert(noopResyncCalls.length === 0, "re-clicking the already-hot tile should not trigger another resync");
+  console.log("Auto-resync on promote: PASS");
+
+  // Restore the pre-existing state the tests below assume (tabB hot). The
+  // resyncVideo wrapper above still forwards to the real implementation, so
+  // leaving it in place is harmless.
+  await viewer.locator(`.tile[data-tab-id="${tabBId}"]`).click();
+  await viewer.waitForTimeout(300);
+
   // --- Live/VOD pause-on-demote behavior ---
   // chrome.scripting.executeScript would hit the same real-gesture permission
   // wall as tabCapture in this harness, so stub it to record calls and verify
